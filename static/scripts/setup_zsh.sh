@@ -478,15 +478,128 @@ alias less='less -MSR --mouse --use-color'
 mkcd() { [ -n "$1" ] || { echo "usage: mkcd <dir>" >&2; return 1; }; mkdir -p "$1" && cd "$1"; }
 
 extract() {
-    [ -f "$1" ] || { echo "extract: no such file: $1" >&2; return 1; }
-    case "$1" in
-        *.tar.gz|*.tgz) tar xzf "$1" ;;
-        *.tar.xz)       tar xJf "$1" ;;
-        *.tar.bz2)      tar xjf "$1" ;;
-        *.zip)          unzip "$1" ;;
-        *.gz)           gunzip "$1" ;;
-        *)              echo "extract: unknown format: $1" >&2; return 1 ;;
+    if [ $# -lt 1 ]; then
+        echo "Usage: extract <archive> [target-dir]" >&2
+        return 1
+    fi
+
+    local file="$1" dest="${2:-}"
+
+    [ -f "$file" ] || { echo "extract: no such file: $file" >&2; return 1; }
+
+    # Convert to absolute path so we can reference it safely from within dest/
+    case "$file" in
+        /*) ;;
+        *)  file="$(pwd)/$file" ;;
     esac
+
+    # ---------- Derive target directory name ----------
+    if [ -z "$dest" ]; then
+        local base; base="$(basename "$file")"
+        local orig="$base"
+
+        # Strip first layer of compound suffix
+        case "$base" in
+            *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tar.lz4|*.tar.lz|*.tar.lzma|*.tar.Z|*.tar.z|*.tar)
+                base="${base%.*}" ;;
+            *.tgz)  base="${base%.tgz}" ;;
+            *.txz)  base="${base%.txz}" ;;
+            *.tbz)  base="${base%.tbz}" ;;
+            *.tbz2) base="${base%.tbz2}" ;;
+            *.tzst) base="${base%.tzst}" ;;
+        esac
+
+        # Strip .tar or single-file compression suffix
+        case "$base" in
+            *.tar) base="${base%.tar}" ;;
+            *.gz|*.xz|*.bz2|*.zst|*.lz4|*.lz|*.lzma|*.Z|*.z|*.zip|*.7z|*.rar|*.cab|*.arj|*.lha|*.lzh|*.cpio|*.deb|*.rpm|*.iso)
+                base="${base%.*}" ;;
+        esac
+
+        # No known extension matched, or result empty -> fall back to original + .extracted
+        if [ -z "$base" ] || [ "$base" = "$orig" ]; then
+            base="${orig}.extracted"
+        fi
+        dest="$base"
+    fi
+
+    # ---------- Confirm if target exists and is non-empty ----------
+    if [ -e "$dest" ] && [ -d "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then
+        printf "extract: directory exists and is not empty: %s. Continue? [y/N] " "$dest"
+        local ans
+        read -r ans
+        [ "$ans" = y ] || [ "$ans" = Y ] || { echo "extract: aborted." >&2; return 1; }
+    fi
+
+    mkdir -p "$dest" || { echo "extract: cannot create directory: $dest" >&2; return 1; }
+    echo "extract: extracting $file -> $dest/"
+
+    local rc=0
+    case "$file" in
+        # ---- tar family ----
+        *.tar.gz|*.tgz)         tar -xzf "$file" -C "$dest" ;;
+        *.tar.xz|*.txz)         tar -xJf "$file" -C "$dest" ;;
+        *.tar.bz2|*.tbz|*.tbz2) tar -xjf "$file" -C "$dest" ;;
+        *.tar.zst|*.tzst)       tar --zstd -xf "$file" -C "$dest" 2>/dev/null \
+                                    || zstd -dc "$file" | tar -xf - -C "$dest" ;;
+        *.tar.lz4)              lz4 -dc "$file" | tar -xf - -C "$dest" ;;
+        *.tar.lz)               lzip -dc "$file" | tar -xf - -C "$dest" ;;
+        *.tar.lzma)             lzma -dc "$file" | tar -xf - -C "$dest" ;;
+        *.tar.Z|*.tar.z)        gzip -dc "$file" | tar -xf - -C "$dest" ;;
+        *.tar)                  tar -xf "$file" -C "$dest" ;;
+
+        # ---- general archives ----
+        *.zip)                  unzip -q "$file" -d "$dest" ;;
+        *.7z)                   7z x -o"$dest" "$file" ;;
+        *.rar)                  unrar x "$file" "$dest"/ ;;
+        *.cab)                  cabextract -d "$dest" "$file" ;;
+        *.arj)                  ( cd "$dest" && arj x "$file" ) ;;
+        *.lha|*.lzh)            ( cd "$dest" && lha x "$file" ) ;;
+        *.cpio)                 ( cd "$dest" && cpio -idmv < "$file" ) ;;
+        *.deb)                  dpkg-deb -x "$file" "$dest" ;;
+        *.rpm)                  ( cd "$dest" && rpm2cpio "$file" | cpio -idmv ) ;;
+        *.iso)                  ( cd "$dest" && bsdtar -xf "$file" ) 2>/dev/null \
+                                    || 7z x -o"$dest" "$file" ;;
+
+        # ---- single-file compression, extract into subdir ----
+        *.gz)                   gunzip -c "$file" > "$dest/$(basename "${file%.gz}")" ;;
+        *.xz)                   xz -dc "$file"     > "$dest/$(basename "${file%.xz}")" ;;
+        *.bz2)                  bunzip2 -c "$file" > "$dest/$(basename "${file%.bz2}")" ;;
+        *.zst)                  zstd -dc "$file"   > "$dest/$(basename "${file%.zst}")" ;;
+        *.lz4)                  lz4 -dc "$file"    > "$dest/$(basename "${file%.lz4}")" ;;
+        *.lz)                   lzip -dc "$file"   > "$dest/$(basename "${file%.lz}")" ;;
+        *.lzma)                 lzma -dc "$file"   > "$dest/$(basename "${file%.lzma}")" ;;
+        *.Z|*.z)                gzip -dc "$file"   > "$dest/$(basename "${file%.*}")" ;;
+
+        *)
+            echo "extract: unknown format: $file" >&2
+            rmdir "$dest" 2>/dev/null
+            return 1 ;;
+    esac
+    rc=$?
+
+    if [ $rc -ne 0 ]; then
+        echo "extract: extraction failed (exit $rc): $file" >&2
+        return $rc
+    fi
+
+    # ---------- Flatten a single top-level directory ----------
+    local n only
+    n=$(find "$dest" -mindepth 1 -maxdepth 1 | wc -l)
+    if [ "$n" -eq 1 ]; then
+        only=$(find "$dest" -mindepth 1 -maxdepth 1)
+        if [ -d "$only" ]; then
+            # Move contents (including hidden files) up one level
+            mv "$only"/* "$dest"/ 2>/dev/null
+            mv "$only"/.[!.]* "$dest"/ 2>/dev/null
+            mv "$only"/..?*   "$dest"/ 2>/dev/null
+            rmdir "$only" 2>/dev/null \
+                && echo "extract: flattened single top-level directory into $dest/"
+        fi
+    fi
+
+    echo "extract: done -> $dest/"
+    return 0
 }
 
 # ------------------------------------------------------------

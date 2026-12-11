@@ -212,6 +212,168 @@ extract() {
 }
 ```
 
+如果需要，你可以复制以下 **增强版** `extract`，这个版本支持更多格式，但是用了 `local` 语法，因此只能在 **`bash`/`zsh`** 使用：
+``` zsh
+extract() {
+    # ---- 参数校验 ----
+    if [ $# -lt 1 ]; then
+        echo "Usage: extract <archive> [target-dir]" >&2
+        return 1
+    fi
+
+    local file="$1" dest="${2:-}"
+
+    # ---- 检查源文件是否存在 ----
+    [ -f "$file" ] || { echo "extract: no such file: $file" >&2; return 1; }
+
+    # ---- 转为绝对路径 ----
+    # 后面可能要在 dest/ 里 cd 进解压，先固定绝对路径避免相对路径失效
+    case "$file" in
+        /*) ;;
+        *)  file="$(pwd)/$file" ;;
+    esac
+
+    # ============================================================
+    # 一、自动推导目标目录名
+    # ============================================================
+    if [ -z "$dest" ]; then
+        local base; base="$(basename "$file")"
+        local orig="$base"
+
+        # ---- 第一步：剥掉复合后缀的第一层 ----
+        # 例如 foo.tar.gz -> foo.tar，foo.tar.zst -> foo.tar
+        case "$base" in
+            *.tar.gz|*.tar.xz|*.tar.bz2|*.tar.zst|*.tar.lz4|*.tar.lz|*.tar.lzma|*.tar.Z|*.tar.z|*.tar)
+                base="${base%.*}" ;;
+            *.tgz)  base="${base%.tgz}" ;;
+            *.txz)  base="${base%.txz}" ;;
+            *.tbz)  base="${base%.tbz}" ;;
+            *.tbz2) base="${base%.tbz2}" ;;
+            *.tzst) base="${base%.tzst}" ;;
+        esac
+
+        # ---- 第二步：再剥掉 .tar 或单文件压缩后缀 ----
+        # foo.tar -> foo；data.gz -> data
+        case "$base" in
+            *.tar) base="${base%.tar}" ;;
+            *.gz|*.xz|*.bz2|*.zst|*.lz4|*.lz|*.lzma|*.Z|*.z|*.zip|*.7z|*.rar|*.cab|*.arj|*.lha|*.lzh|*.cpio|*.deb|*.rpm|*.iso)
+                base="${base%.*}" ;;
+        esac
+
+        # ---- 兜底：不认识的后缀或剥完为空，加 .extracted 后缀 ----
+        if [ -z "$base" ] || [ "$base" = "$orig" ]; then
+            base="${orig}.extracted"
+        fi
+        dest="$base"
+    fi
+
+    # ============================================================
+    # 二、目标目录已存在且非空 -> 询问是否覆盖
+    # ============================================================
+    if [ -e "$dest" ] && [ -d "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then
+        printf "extract: directory exists and is not empty: %s. Continue? [y/N] " "$dest"
+        local ans
+        read -r ans
+        [ "$ans" = y ] || [ "$ans" = Y ] || { echo "extract: aborted." >&2; return 1; }
+    fi
+
+    # ---- 创建目标目录 ----
+    mkdir -p "$dest" || { echo "extract: cannot create directory: $dest" >&2; return 1; }
+    echo "extract: extracting $file -> $dest/"
+
+    # ============================================================
+    # 三、按扩展名分发到对应的解压命令
+    # ============================================================
+    local rc=0
+    case "$file" in
+        # ---------- tar 家族：直接解压到目标目录 ----------
+        *.tar.gz|*.tgz)         tar -xzf "$file" -C "$dest" ;;
+        *.tar.xz|*.txz)         tar -xJf "$file" -C "$dest" ;;
+        *.tar.bz2|*.tbz|*.tbz2) tar -xjf "$file" -C "$dest" ;;
+        # tar.zst 优先尝试 tar --zstd，失败则降级到 zstd|tar 管道
+        *.tar.zst|*.tzst)       tar --zstd -xf "$file" -C "$dest" 2>/dev/null \
+                                    || zstd -dc "$file" | tar -xf - -C "$dest" ;;
+        *.tar.lz4)              lz4 -dc "$file" | tar -xf - -C "$dest" ;;
+        *.tar.lz)               lzip -dc "$file" | tar -xf - -C "$dest" ;;
+        *.tar.lzma)             lzma -dc "$file" | tar -xf - -C "$dest" ;;
+        *.tar.Z|*.tar.z)        gzip -dc "$file" | tar -xf - -C "$dest" ;;
+        *.tar)                  tar -xf "$file" -C "$dest" ;;
+
+        # ---------- 通用归档格式 ----------
+        *.zip)                  unzip -q "$file" -d "$dest" ;;
+        *.7z)                   7z x -o"$dest" "$file" ;;
+        *.rar)                  unrar x "$file" "$dest"/ ;;
+        *.cab)                  cabextract -d "$dest" "$file" ;;
+        # arj / lha / cpio 需要先 cd 到目标目录再解压
+        *.arj)                  ( cd "$dest" && arj x "$file" ) ;;
+        *.lha|*.lzh)            ( cd "$dest" && lha x "$file" ) ;;
+        *.cpio)                 ( cd "$dest" && cpio -idmv < "$file" ) ;;
+        *.deb)                  dpkg-deb -x "$file" "$dest" ;;
+        *.rpm)                  ( cd "$dest" && rpm2cpio "$file" | cpio -idmv ) ;;
+        # iso 优先用 bsdtar，失败则降级到 7z
+        *.iso)                  ( cd "$dest" && bsdtar -xf "$file" ) 2>/dev/null \
+                                    || 7z x -o"$dest" "$file" ;;
+
+        # ---------- 单文件压缩：解压出内容，放进子目录 ----------
+        # 例如 data.gz  -> data/data
+        #      foo.xz   -> foo/foo
+        *.gz)                   gunzip -c "$file" > "$dest/$(basename "${file%.gz}")" ;;
+        *.xz)                   xz -dc "$file"     > "$dest/$(basename "${file%.xz}")" ;;
+        *.bz2)                  bunzip2 -c "$file" > "$dest/$(basename "${file%.bz2}")" ;;
+        *.zst)                  zstd -dc "$file"   > "$dest/$(basename "${file%.zst}")" ;;
+        *.lz4)                  lz4 -dc "$file"    > "$dest/$(basename "${file%.lz4}")" ;;
+        *.lz)                   lzip -dc "$file"   > "$dest/$(basename "${file%.lz}")" ;;
+        *.lzma)                 lzma -dc "$file"   > "$dest/$(basename "${file%.lzma}")" ;;
+        *.Z|*.z)                gzip -dc "$file"   > "$dest/$(basename "${file%.*}")" ;;
+
+        # ---------- 未知格式：清理已创建的目录并报错 ----------
+        *)
+            echo "extract: unknown format: $file" >&2
+            rmdir "$dest" 2>/dev/null
+            return 1 ;;
+    esac
+    rc=$?
+
+    # ---- 解压失败直接返回，不再做后续处理 ----
+    if [ $rc -ne 0 ]; then
+        echo "extract: extraction failed (exit $rc): $file" >&2
+        return $rc
+    fi
+
+    # ============================================================
+    # 四、防套娃：若目标目录下只有一个顶层目录，把内容上移
+    # ============================================================
+    local n only
+    n=$(find "$dest" -mindepth 1 -maxdepth 1 | wc -l)
+    if [ "$n" -eq 1 ]; then
+        only=$(find "$dest" -mindepth 1 -maxdepth 1)
+        if [ -d "$only" ]; then
+            # 移动普通文件、隐藏文件、以及 ..xxx 这类特殊隐藏文件
+            mv "$only"/* "$dest"/ 2>/dev/null
+            mv "$only"/.[!.]* "$dest"/ 2>/dev/null
+            mv "$only"/..?*   "$dest"/ 2>/dev/null
+            rmdir "$only" 2>/dev/null \
+                && echo "extract: flattened single top-level directory into $dest/"
+        fi
+    fi
+
+    echo "extract: done -> $dest/"
+    return 0
+}
+```
+
+> - **支持格式**：
+>
+> | 类别 | 格式 |
+> |:---:|:---|
+> | tar 系列 | .tar .tar.gz .tgz .tar.xz .txz .tar.bz2 .tbz .tbz2 .tar.zst .tzst .tar.lz4 .tar.lz .tar.lzma .tar.Z .tar.z |
+> | 归档 | .zip .7z .rar .cab .arj .lha .lzh .cpio .deb .rpm .iso |
+> | 单文件压缩 | .gz .xz .bz2 .zst .lz4 .lz .lzma .Z .z |
+
+> - 缺失对应命令时只有该分支会报错，不影响其他格式：
+> ```
+> tar gzip bzip2 xz zstd lz4 lzip unzip 7z unrar cabextract arj lha cpio dpkg-deb rpm2cpio bsdtar
+> ```
 
 ## 3. 补全系统
 
