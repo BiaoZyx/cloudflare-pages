@@ -348,10 +348,13 @@ extract() {
     if [ "$n" -eq 1 ]; then
         only=$(find "$dest" -mindepth 1 -maxdepth 1)
         if [ -d "$only" ]; then
-            # 移动普通文件、隐藏文件、以及 ..xxx 这类特殊隐藏文件
-            mv "$only"/* "$dest"/ 2>/dev/null
-            mv "$only"/.[!.]* "$dest"/ 2>/dev/null
-            mv "$only"/..?*   "$dest"/ 2>/dev/null
+            # (N) = null glob：该 glob 无匹配时展开为空，不报 NOMATCH
+            # 三类文件收集进数组，数组为空则跳过 mv，避免无参 mv 报 usage
+            local -a files
+            files=("$only"/*(N) "$only"/.[!.]*(N) "$only"/..?*(N))
+            if (( $#files )); then
+                mv -- "${files[@]}" "$dest"/ 2>/dev/null
+            fi
             rmdir "$only" 2>/dev/null \
                 && echo "extract: flattened single top-level directory into $dest/"
         fi

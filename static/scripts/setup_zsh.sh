@@ -589,10 +589,15 @@ extract() {
     if [ "$n" -eq 1 ]; then
         only=$(find "$dest" -mindepth 1 -maxdepth 1)
         if [ -d "$only" ]; then
-            # Move contents (including hidden files) up one level
-            mv "$only"/* "$dest"/ 2>/dev/null
-            mv "$only"/.[!.]* "$dest"/ 2>/dev/null
-            mv "$only"/..?*   "$dest"/ 2>/dev/null
+            # (N) = null glob qualifier: an unmatched glob expands to zero
+            # arguments instead of raising zsh's NOMATCH error.
+            # Collect all three categories (normal / dotfiles / ".." specials)
+            # into one array, then skip mv entirely when the array is empty.
+            local -a files
+            files=("$only"/*(N) "$only"/.[!.]*(N) "$only"/..?*(N))
+            if (( $#files )); then
+                mv -- "${files[@]}" "$dest"/ 2>/dev/null
+            fi
             rmdir "$only" 2>/dev/null \
                 && echo "extract: flattened single top-level directory into $dest/"
         fi
